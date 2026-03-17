@@ -128,6 +128,33 @@
     text-align: center;
     line-height: 1.4;
   }
+
+  #bookmarklet-info {
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    margin-top: 20px;
+    width: min(420px, 95vw);
+  }
+
+  #bookmarklet-info p {
+    font-size: 0.78rem;
+    color: #888;
+    text-align: center;
+    line-height: 1.5;
+  }
+
+  #bookmarklet-info a.bookmarklet-link {
+    display: inline-block;
+    background: #5a5ae6;
+    color: white;
+    text-decoration: none;
+    border-radius: 8px;
+    padding: 10px 20px;
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
 </style>
 </head>
 <body>
@@ -141,6 +168,7 @@
   <textarea id="words-input" placeholder="Paste JSON or words here..."></textarea>
   <button onclick="handleManualInput()">Load Words</button>
 </div>
+<div id="bookmarklet-info"></div>
 
 <script>
 // ── Scraping / Parsing Logic (adapted from user's hook) ──
@@ -219,10 +247,25 @@ function extractWordsFromObject(obj) {
   return null;
 }
 
+function extractWordsFromConnectionsJson(text) {
+  // Targeted parser for the known NYT Connections API format
+  try {
+    const data = JSON.parse(text.trim());
+    if (data.categories && Array.isArray(data.categories)) {
+      const words = data.categories
+        .flatMap(cat => cat.cards || [])
+        .map(card => card.content)
+        .filter(c => typeof c === "string")
+        .map(normalizeWord);
+      if (words.length === 16) return words;
+    }
+  } catch {}
+  return null;
+}
+
 function extractWordsFromJson(text) {
   try {
-    const parsed = JSON.parse(text.trim());
-    return extractWordsFromObject(parsed);
+    return extractWordsFromConnectionsJson(text) || extractWordsFromObject(JSON.parse(text.trim()));
   } catch { return null; }
 }
 
@@ -246,24 +289,39 @@ function todayString() {
   return `${y}-${m}-${day}`;
 }
 
+async function tryFetch(url) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const text = await res.text();
+    return extractWordsFromJson(text);
+  } catch (e) {
+    console.log("Fetch failed for", url, e);
+    return null;
+  }
+}
+
 async function fetchPuzzle() {
   const today = todayString();
-  const urls = [
-    `https://www.nytimes.com/svc/connections/v2/${today}.json`,
-    `https://www.nytimes.com/svc/connections/v1/${today}.json`,
+  const nytUrl = `https://www.nytimes.com/svc/connections/v2/${today}.json`;
+
+  // 1. Try direct (will fail with CORS but costs nothing to try)
+  status.textContent = "Fetching from NYT...";
+  const direct = await tryFetch(nytUrl);
+  if (direct) return direct;
+
+  // 2. Try CORS proxies
+  const proxies = [
+    { name: "allorigins", fn: url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}` },
+    { name: "codetabs", fn: url => `https://api.codetabs.com/v1/proxy/?quest=${encodeURIComponent(url)}` },
   ];
 
-  for (const url of urls) {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) continue;
-      const text = await res.text();
-      const words = extractWordsFromJson(text);
-      if (words) return words;
-    } catch (e) {
-      console.log("Fetch failed for", url, e);
-    }
+  for (const proxy of proxies) {
+    status.textContent = `Trying proxy (${proxy.name})...`;
+    const result = await tryFetch(proxy.fn(nytUrl));
+    if (result) return result;
   }
+
   return null;
 }
 
@@ -538,19 +596,109 @@ document.addEventListener("touchmove", function(e) {
   if (dragState) e.preventDefault();
 }, { passive: false });
 
+// ── Bookmarklet ──
+
+function getBookmarkletCode() {
+  // The bookmarklet runs the user's scraping hook on the NYT page,
+  // then redirects here with words in the hash.
+  const helperUrl = location.href.split("#")[0];
+  return `javascript:void(function(){${encodeURIComponent(
+    `(function(){` +
+    `var WORD_RE=/^[A-Z0-9][A-Z0-9 '&\\/.\\-]{0,40}$/i;` +
+    `function norm(s){return String(s).replace(/\\s+/g," ").trim()}` +
+    `function ok(s){var t=norm(s);if(!t||t.length>40)return false;if(!WORD_RE.test(t))return false;if(/^\\d+$/.test(t))return false;return true}` +
+    `function uniq(a){return[...new Set(a.map(function(x){return String(x).trim()}).filter(Boolean))]}` +
+    `function deep(n,o){o=o||[];if(typeof n==="string"){o.push(n);return o}if(Array.isArray(n)){n.forEach(function(x){deep(x,o)});return o}if(n&&typeof n==="object"){Object.values(n).forEach(function(v){deep(v,o)})}return o}` +
+    `function scan(n,p,o){p=p||"r";o=o||[];if(!n)return o;` +
+    `if(Array.isArray(n)){var s=n.filter(function(v){return typeof v==="string"});if(s.length>=12)o.push(s);` +
+    `var pr=n.map(function(v){if(!v||typeof v!=="object")return null;return v.word||v.words||v.label||v.text||v.name||v.value||null}).flat().filter(function(v){return typeof v==="string"});if(pr.length>=12)o.push(pr);` +
+    `n.forEach(function(v,i){scan(v,p+"["+i+"]",o)});return o}` +
+    `if(typeof n==="object"){Object.entries(n).forEach(function(e){var k=e[0],v=e[1];if(Array.isArray(v)&&["words","cards","tiles","board","entries","items","answers"].indexOf(k.toLowerCase())>=0)o.push(deep(v));if(v&&typeof v==="object")scan(v,p+"."+k,o)});var d=deep(n);if(d.length>=16)o.push(d)}return o}` +
+    `function best(lists){var top=null,topS=-1;lists.forEach(function(l){var a=uniq(l.map(norm).filter(ok));if(a.length===16){var s=0;a.forEach(function(w){if(w.length>=3&&w.length<=20)s++;if(!/[<>={}\\[\\]]/.test(w))s++;if(!/^https?:/i.test(w))s++});if(s>topS){topS=s;top=a}}});return top}` +
+    `var found=null;` +
+    // Try __NEXT_DATA__
+    `var nd=document.querySelector("#__NEXT_DATA__");if(nd&&nd.textContent){try{var j=JSON.parse(nd.textContent);var c=scan(j);found=best(c)}catch(e){}}` +
+    // Try script tags
+    `if(!found){Array.from(document.scripts).forEach(function(s){if(found)return;var t=s.textContent||"";if(t.length<100)return;t=t.trim();if(t[0]==="{"||t[0]==="["){try{var j=JSON.parse(t);var c=scan(j);var r=best(c);if(r)found=r}catch(e){}}});}` +
+    // Try DOM
+    `if(!found){var els=Array.from(document.querySelectorAll("button,[role=button],div,span"));var texts=els.map(function(e){return(e.innerText||e.textContent||"").trim()}).filter(ok);var u=uniq(texts.map(norm).filter(ok));if(u.length===16)found=u}` +
+    `if(found){location.href="${helperUrl}#words="+encodeURIComponent(found.join(","))}else{alert("Could not find 16 Connections words on this page.")}` +
+    `})();`
+  )}}())`
+}
+
+function showBookmarklet() {
+  const info = document.getElementById("bookmarklet-info");
+  info.style.display = "flex";
+  info.innerHTML = "";
+
+  const p1 = document.createElement("p");
+  p1.textContent = "Drag this bookmarklet to your bookmarks bar, then click it on the NYT Connections page:";
+  info.appendChild(p1);
+
+  const a = document.createElement("a");
+  a.className = "bookmarklet-link";
+  a.href = getBookmarkletCode();
+  a.textContent = "Get Connections Words";
+  a.addEventListener("click", function(e) { e.preventDefault(); });
+  info.appendChild(a);
+
+  const p2 = document.createElement("p");
+  p2.textContent = "On mobile: copy the bookmarklet URL and save it as a bookmark manually.";
+  info.appendChild(p2);
+}
+
 // ── Init ──
 
-async function init() {
-  // TODO: re-enable fetching once drag-and-drop is solid
-  words = [
-    "STRAWBERRY", "GO", "THUNDERSTRUCK", "NEW YORK CITY",
-    "FISH", "QUARTERBACK", "WATERMELON", "A",
-    "ENCYCLOPEDIA", "SOLD OUT", "HIP HOP", "MANGO",
-    "BUMBLEBEE", "RED CARPET", "OX", "NIGHTCLUB",
-  ];
-  status.textContent = "Dev mode — drag to rearrange";
-  renderGrid();
+function loadWordsFromHash() {
+  const hash = location.hash;
+  if (!hash.startsWith("#words=")) return null;
+  const raw = decodeURIComponent(hash.slice("#words=".length));
+  const list = raw.split(",").map(normalizeWord).filter(isWordLike);
+  return list.length === 16 ? list : null;
 }
+
+async function init() {
+  // 1. Check URL hash (bookmarklet landing)
+  const hashWords = loadWordsFromHash();
+  if (hashWords) {
+    words = hashWords;
+    status.textContent = `Today's puzzle (${todayString()})`;
+    renderGrid();
+    return;
+  }
+
+  // 2. Try direct API fetch
+  try {
+    const result = await fetchPuzzle();
+    if (result) {
+      words = result;
+      status.textContent = `Today's puzzle (${todayString()})`;
+      renderGrid();
+      return;
+    }
+  } catch (e) {
+    console.error("Fetch error:", e);
+  }
+
+  // 3. Show fallbacks
+  status.textContent = "Could not fetch puzzle automatically.";
+  showManualInput("CORS blocked the API request.");
+  showBookmarklet();
+}
+
+// Re-check hash on navigation (e.g. bookmarklet redirect)
+window.addEventListener("hashchange", function() {
+  const hashWords = loadWordsFromHash();
+  if (hashWords) {
+    words = hashWords;
+    status.textContent = `Today's puzzle (${todayString()})`;
+    errorDiv.textContent = "";
+    manualDiv.style.display = "none";
+    document.getElementById("bookmarklet-info").style.display = "none";
+    renderGrid();
+  }
+});
 
 init();
 </script>
