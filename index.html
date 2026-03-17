@@ -253,12 +253,13 @@ function extractWordsFromConnectionsJson(text) {
   try {
     const data = JSON.parse(text.trim());
     if (data.categories && Array.isArray(data.categories)) {
-      const words = data.categories
+      const cards = data.categories
         .flatMap(cat => cat.cards || [])
-        .map(card => card.content)
-        .filter(c => typeof c === "string")
-        .map(normalizeWord);
-      if (words.length === 16) return words;
+        .filter(c => typeof c.content === "string" && typeof c.position === "number");
+      if (cards.length === 16) {
+        cards.sort((a, b) => a.position - b.position);
+        return cards.map(c => normalizeWord(c.content));
+      }
     }
   } catch {}
   return null;
