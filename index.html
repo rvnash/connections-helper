@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Connections Helper</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: #121214;
+    color: #e8e8e8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100dvh;
+    padding: 20px;
+    -webkit-user-select: none;
+    user-select: none;
+    overscroll-behavior: none;
+    overflow: hidden;
+    -webkit-touch-callout: none;
+  }
+
+  h1 {
+    font-size: 1.3rem;
+    font-weight: 600;
+    margin-bottom: 6px;
+    letter-spacing: 0.02em;
+  }
+
+  #status {
+    font-size: 0.85rem;
+    color: #888;
+    margin-bottom: 20px;
+    text-align: center;
+  }
+
+  #grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    width: min(420px, 95vw, 70dvh);
+    aspect-ratio: 1;
+    position: relative;
+  }
+
+  .cell {
+    background: #2a2a2e;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    font-size: clamp(0.75rem, 3.2vw, 1rem);
+    font-weight: 600;
+    padding: 6px 4px;
+    cursor: grab;
+    transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.15s ease;
+    word-break: break-word;
+    overflow: hidden;
+    line-height: 1.2;
+    touch-action: none;
+    position: relative;
+    z-index: 1;
+  }
+
+  .cell:hover { background: #3a3a3e; }
+
+  .cell.dragging {
+    z-index: 100;
+    transform: scale(1.08);
+    box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+    background: #4a4a50;
+    cursor: grabbing;
+    transition: none;
+  }
+
+
+  #error {
+    color: #ff6b6b;
+    font-size: 0.85rem;
+    margin-top: 12px;
+    text-align: center;
+    max-width: 400px;
+  }
+
+  #manual-input {
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+    width: min(420px, 95vw);
+  }
+
+  #manual-input textarea {
+    width: 100%;
+    height: 120px;
+    background: #1e1e22;
+    color: #e8e8e8;
+    border: 1px solid #444;
+    border-radius: 8px;
+    padding: 10px;
+    font-family: monospace;
+    font-size: 0.8rem;
+    resize: vertical;
+  }
+
+  #manual-input button {
+    background: #5a5ae6;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    padding: 10px 24px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  #manual-input button:hover { background: #4a4ad6; }
+
+  #manual-input p {
+    font-size: 0.78rem;
+    color: #888;
+    text-align: center;
+    line-height: 1.4;
+  }
+</style>
+</head>
+<body>
+
+<h1>Connections Helper</h1>
+<div id="status">Loading today's puzzle...</div>
+<div id="grid"></div>
+<div id="error"></div>
+<div id="manual-input">
+  <p>Paste the JSON response from the NYT Connections API, or just the 16 words (one per line).</p>
+  <textarea id="words-input" placeholder="Paste JSON or words here..."></textarea>
+  <button onclick="handleManualInput()">Load Words</button>
+</div>
+
+<script>
+// ── Scraping / Parsing Logic (adapted from user's hook) ──
+
+const WORD_RE = /^[A-Z0-9][A-Z0-9 '&/.\-]{0,40}$/i;
+
+function normalizeWord(s) {
+  return String(s).replace(/\s+/g, " ").trim();
+}
+
+function isWordLike(s) {
+  const t = normalizeWord(s);
+  if (!t || t.length > 40) return false;
+  if (!WORD_RE.test(t)) return false;
+  if (/^\d+$/.test(t)) return false;
+  return true;
+}
+
+function uniq(arr) {
+  return [...new Set(arr.map(x => String(x).trim()).filter(Boolean))];
+}
+
+function scoreWordList(words) {
+  const arr = uniq(words.map(normalizeWord).filter(isWordLike));
+  if (arr.length !== 16) return -1;
+  let score = 0;
+  for (const w of arr) {
+    if (w.length >= 3 && w.length <= 20) score += 1;
+    if (!/[<>={}[\]]/.test(w)) score += 1;
+    if (!/^https?:/i.test(w)) score += 1;
+  }
+  return score;
+}
+
+function extractStringsDeep(node, out = []) {
+  if (typeof node === "string") { out.push(node); return out; }
+  if (Array.isArray(node)) { for (const item of node) extractStringsDeep(item, out); return out; }
+  if (node && typeof node === "object") { for (const v of Object.values(node)) extractStringsDeep(v, out); }
+  return out;
+}
+
+function candidateListsFromObject(node, path = "root", out = []) {
+  if (!node) return out;
+  if (Array.isArray(node)) {
+    const stringOnly = node.filter(v => typeof v === "string");
+    if (stringOnly.length >= 12) out.push({ source: `${path}[]`, words: stringOnly });
+    const projected = node
+      .map(v => { if (!v || typeof v !== "object") return null; return v.word ?? v.words ?? v.label ?? v.text ?? v.name ?? v.value ?? null; })
+      .flatMap(v => Array.isArray(v) ? v : [v])
+      .filter(v => typeof v === "string");
+    if (projected.length >= 12) out.push({ source: `${path}[projected]`, words: projected });
+    node.forEach((v, i) => candidateListsFromObject(v, `${path}[${i}]`, out));
+    return out;
+  }
+  if (typeof node === "object") {
+    for (const [k, v] of Object.entries(node)) {
+      const key = k.toLowerCase();
+      if (Array.isArray(v) && ["words", "cards", "tiles", "board", "entries", "items", "answers"].includes(key)) {
+        out.push({ source: `${path}.${k}`, words: extractStringsDeep(v) });
+      }
+      if (v && typeof v === "object") candidateListsFromObject(v, `${path}.${k}`, out);
+    }
+    const deep = extractStringsDeep(node);
+    if (deep.length >= 16) out.push({ source: `${path}[deep]`, words: deep });
+  }
+  return out;
+}
+
+function extractWordsFromObject(obj) {
+  const candidates = candidateListsFromObject(obj, "root");
+  candidates.sort((a, b) => scoreWordList(b.words) - scoreWordList(a.words));
+  for (const c of candidates) {
+    const arr = uniq(c.words.map(normalizeWord).filter(isWordLike));
+    if (arr.length === 16) return arr;
+  }
+  return null;
+}
+
+function extractWordsFromJson(text) {
+  try {
+    const parsed = JSON.parse(text.trim());
+    return extractWordsFromObject(parsed);
+  } catch { return null; }
+}
+
+function extractWordsFromLines(text) {
+  const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
+  const words = lines.map(normalizeWord).filter(isWordLike);
+  if (words.length === 16) return uniq(words);
+  // Try comma-separated
+  const commaWords = text.split(/,/).map(s => normalizeWord(s)).filter(isWordLike);
+  if (commaWords.length === 16) return uniq(commaWords);
+  return null;
+}
+
+// ── Fetching ──
+
+function todayString() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+async function fetchPuzzle() {
+  const today = todayString();
+  const urls = [
+    `https://www.nytimes.com/svc/connections/v2/${today}.json`,
+    `https://www.nytimes.com/svc/connections/v1/${today}.json`,
+  ];
+
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) continue;
+      const text = await res.text();
+      const words = extractWordsFromJson(text);
+      if (words) return words;
+    } catch (e) {
+      console.log("Fetch failed for", url, e);
+    }
+  }
+  return null;
+}
+
+// ── Grid & Drag-and-Drop ──
+
+let words = [];
+let cells = [];  // cells[slot] = DOM element at that grid slot
+let dragState = null;
+
+const grid = document.getElementById("grid");
+const status = document.getElementById("status");
+const errorDiv = document.getElementById("error");
+const manualDiv = document.getElementById("manual-input");
+
+const _measure = document.createElement("span");
+_measure.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap;pointer-events:none;";
+document.body.appendChild(_measure);
+
+function fitText(cell) {
+  cell.style.fontSize = "";
+  const style = getComputedStyle(cell);
+  _measure.style.fontFamily = style.fontFamily;
+  _measure.style.fontWeight = style.fontWeight;
+  _measure.style.letterSpacing = style.letterSpacing;
+  _measure.textContent = cell.textContent;
+
+  const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+  const maxW = cell.clientWidth - padX;
+  const maxH = cell.clientHeight - padY;
+
+  let s = parseFloat(style.fontSize);
+  for (; s >= 8; s -= 0.5) {
+    _measure.style.fontSize = s + "px";
+    _measure.style.lineHeight = style.lineHeight;
+    // Check if single-word fits on one line, or multi-word fits within cell height
+    const textW = _measure.offsetWidth;
+    const lineH = parseFloat(getComputedStyle(_measure).lineHeight) || s * 1.2;
+    const hasSpaces = cell.textContent.includes(" ");
+    if (hasSpaces) {
+      // Multi-word: allow wrapping, check total height
+      const lines = Math.ceil(textW / maxW);
+      if (lines * lineH <= maxH) break;
+    } else {
+      // Single word: must fit on one line
+      if (textW <= maxW) break;
+    }
+  }
+  cell.style.fontSize = s + "px";
+}
+
+function renderGrid() {
+  grid.innerHTML = "";
+  cells = [];
+  for (let i = 0; i < words.length; i++) {
+    const cell = document.createElement("div");
+    cell.className = "cell";
+    cell.textContent = words[i];
+    cell.style.order = i;
+    cell.addEventListener("pointerdown", onPointerDown);
+    grid.appendChild(cell);
+    cells.push(cell);
+  }
+  // Fit text after all cells are in the DOM and laid out
+  requestAnimationFrame(() => cells.forEach(fitText));
+}
+
+function getSlotRect(slot) {
+  const gridRect = grid.getBoundingClientRect();
+  const gap = 8;
+  const cols = 4;
+  const cellW = (gridRect.width - gap * (cols - 1)) / cols;
+  const cellH = (gridRect.height - gap * (cols - 1)) / cols;
+  const col = slot % cols;
+  const row = Math.floor(slot / cols);
+  return {
+    left: gridRect.left + col * (cellW + gap),
+    top: gridRect.top + row * (cellH + gap),
+    width: cellW,
+    height: cellH,
+  };
+}
+
+function getSlotAtPoint(x, y) {
+  let best = -1, bestDist = Infinity;
+  for (let i = 0; i < 16; i++) {
+    const r = getSlotRect(i);
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const d = Math.hypot(x - cx, y - cy);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return best;
+}
+
+function moveGap(from, to) {
+  // FLIP step 1: record old positions
+  const oldRects = new Map();
+  for (const el of cells) oldRects.set(el, el.getBoundingClientRect());
+
+  // Shift the dragged cell in the array from index `from` to index `to`.
+  // This causes the cells between them to shift by one slot.
+  const [moved] = cells.splice(from, 1);
+  cells.splice(to, 0, moved);
+
+  // Update CSS order to match new array positions
+  for (let i = 0; i < cells.length; i++) cells[i].style.order = i;
+
+  // FLIP step 2: animate cells (skip the dragged one, it's invisible)
+  for (const el of cells) {
+    if (el === dragState.cell) continue;
+    const oldR = oldRects.get(el);
+    const newR = el.getBoundingClientRect();
+    const dx = oldR.left - newR.left;
+    const dy = oldR.top - newR.top;
+    if (dx === 0 && dy === 0) continue;
+    el.style.transition = "none";
+    el.style.transform = `translate(${dx}px, ${dy}px)`;
+    el.offsetHeight; // force reflow
+    el.style.transition = "transform 0.2s ease";
+    el.style.transform = "";
+  }
+}
+
+function onPointerDown(e) {
+  if (dragState) return;
+  e.preventDefault();
+
+  const cell = e.currentTarget;
+  const slot = cells.indexOf(cell);
+  const rect = cell.getBoundingClientRect();
+  const gridRect = grid.getBoundingClientRect();
+
+  // Create a floating clone that follows the pointer
+  const clone = cell.cloneNode(true);
+  clone.className = "cell dragging";
+  clone.style.position = "absolute";
+  clone.style.width = rect.width + "px";
+  clone.style.height = rect.height + "px";
+  clone.style.left = (rect.left - gridRect.left) + "px";
+  clone.style.top = (rect.top - gridRect.top) + "px";
+  clone.style.margin = "0";
+  grid.appendChild(clone);
+
+  // Hide the original cell but keep it in flow (holds the gap)
+  cell.style.visibility = "hidden";
+
+  // Capture pointer on the original cell (capture works even when hidden)
+  cell.setPointerCapture(e.pointerId);
+
+  dragState = {
+    cell,
+    clone,
+    gapSlot: slot,
+    offsetX: e.clientX - rect.left,
+    offsetY: e.clientY - rect.top,
+    pointerId: e.pointerId,
+  };
+
+  cell.addEventListener("pointermove", onPointerMove);
+  cell.addEventListener("pointerup", onPointerUp);
+  cell.addEventListener("pointercancel", onPointerUp);
+  cell.addEventListener("lostpointercapture", onPointerUp);
+}
+
+function onPointerMove(e) {
+  if (!dragState) return;
+  e.preventDefault();
+
+  const { clone, offsetX, offsetY } = dragState;
+  const gridRect = grid.getBoundingClientRect();
+  const cloneW = parseFloat(clone.style.width);
+  const cloneH = parseFloat(clone.style.height);
+
+  // Clamp clone position to stay inside the grid
+  let left = e.clientX - offsetX - gridRect.left;
+  let top = e.clientY - offsetY - gridRect.top;
+  left = Math.max(0, Math.min(left, gridRect.width - cloneW));
+  top = Math.max(0, Math.min(top, gridRect.height - cloneH));
+
+  clone.style.left = left + "px";
+  clone.style.top = top + "px";
+
+  const targetSlot = getSlotAtPoint(e.clientX, e.clientY);
+  if (targetSlot >= 0 && targetSlot !== dragState.gapSlot) {
+    moveGap(dragState.gapSlot, targetSlot);
+    dragState.gapSlot = targetSlot;
+  }
+}
+
+function onPointerUp(e) {
+  if (!dragState) return;
+  e.preventDefault();
+
+  const { cell, clone, gapSlot, pointerId } = dragState;
+  cell.releasePointerCapture(pointerId);
+
+  cell.removeEventListener("pointermove", onPointerMove);
+  cell.removeEventListener("pointerup", onPointerUp);
+  cell.removeEventListener("pointercancel", onPointerUp);
+  cell.removeEventListener("lostpointercapture", onPointerUp);
+
+  // Animate clone to final slot position
+  const gridRect = grid.getBoundingClientRect();
+  const slotR = getSlotRect(gapSlot);
+  const targetLeft = slotR.left - gridRect.left;
+  const targetTop = slotR.top - gridRect.top;
+
+  const currentLeft = parseFloat(clone.style.left);
+  const currentTop = parseFloat(clone.style.top);
+  const needsAnim = Math.abs(currentLeft - targetLeft) > 1 || Math.abs(currentTop - targetTop) > 1;
+
+  function settle() {
+    cell.style.visibility = "";
+    clone.remove();
+    dragState = null;
+  }
+
+  if (needsAnim) {
+    clone.classList.remove("dragging");
+    clone.style.transition = "left 0.15s ease, top 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease";
+    clone.style.left = targetLeft + "px";
+    clone.style.top = targetTop + "px";
+    clone.addEventListener("transitionend", settle, { once: true });
+  } else {
+    settle();
+  }
+}
+
+// ── Manual Input ──
+
+function showManualInput(msg) {
+  errorDiv.textContent = msg;
+  manualDiv.style.display = "flex";
+}
+
+function handleManualInput() {
+  const text = document.getElementById("words-input").value.trim();
+  if (!text) return;
+
+  let extracted = extractWordsFromJson(text) || extractWordsFromLines(text);
+  if (extracted && extracted.length === 16) {
+    words = extracted;
+    status.textContent = "Puzzle loaded (manual input)";
+    errorDiv.textContent = "";
+    manualDiv.style.display = "none";
+    renderGrid();
+  } else {
+    // Diagnostics: show what we got
+    const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
+    const normalized = lines.map(normalizeWord);
+    const passed = normalized.filter(isWordLike);
+    const failed = normalized.filter(w => !isWordLike(w));
+    const deduped = uniq(passed);
+
+    let msg = `Got ${lines.length} lines, ${passed.length} passed word filter, ${deduped.length} unique.`;
+    if (failed.length > 0) {
+      msg += ` Rejected: ${failed.map(w => `"${w}"`).join(", ")}.`;
+    }
+    if (deduped.length !== 16) {
+      msg += ` Need exactly 16 unique words.`;
+    }
+    errorDiv.textContent = msg;
+  }
+}
+
+// Make it available globally for the console-based approach
+window.handleManualInput = handleManualInput;
+
+// Prevent iOS Safari scroll/rubber-band while dragging
+document.addEventListener("touchmove", function(e) {
+  if (dragState) e.preventDefault();
+}, { passive: false });
+
+// ── Init ──
+
+async function init() {
+  // TODO: re-enable fetching once drag-and-drop is solid
+  words = [
+    "STRAWBERRY", "GO", "THUNDERSTRUCK", "NEW YORK CITY",
+    "FISH", "QUARTERBACK", "WATERMELON", "A",
+    "ENCYCLOPEDIA", "SOLD OUT", "HIP HOP", "MANGO",
+    "BUMBLEBEE", "RED CARPET", "OX", "NIGHTCLUB",
+  ];
+  status.textContent = "Dev mode — drag to rearrange";
+  renderGrid();
+}
+
+init();
+</script>
+</body>
+</html>
