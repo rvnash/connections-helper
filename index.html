@@ -122,6 +122,26 @@
 
   #manual-input button:hover { background: #4a4ad6; }
 
+  #retry-btn {
+    display: none;
+    background: #5a5ae6;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    padding: 10px 24px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    margin-top: 14px;
+  }
+
+  #retry-btn:hover { background: #4a4ad6; }
+
+  #retry-btn:disabled {
+    background: #3a3a40;
+    cursor: default;
+  }
+
   #manual-input p {
     font-size: 0.78rem;
     color: #888;
@@ -164,6 +184,7 @@
 <div id="status">Loading today's puzzle...</div>
 <div id="grid"></div>
 <div id="error"></div>
+<button id="retry-btn" onclick="retryFetch()">Try Again</button>
 <div id="manual-input">
   <p>Paste the JSON response from the NYT Connections API, or just the 16 words (one per line).</p>
   <textarea id="words-input" placeholder="Paste JSON or words here..."></textarea>
@@ -291,12 +312,62 @@ function todayString() {
   return `${y}-${m}-${day}`;
 }
 
-async function tryFetch(url) {
+// Deterministic shuffle (xorshift seeded from a string) so sources that only
+// provide solution groupings don't spoil the puzzle, and reloads are stable.
+function seededShuffle(arr, seedStr) {
+  let h = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const rand = () => {
+    h ^= h << 13; h ^= h >>> 17; h ^= h << 5;
+    return (h >>> 0) / 4294967296;
+  };
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// Parser for community GitHub archives shaped like
+// [{date: "YYYY-MM-DD", answers: [{group, members: [...]}, ...]}, ...]
+// Groupings are the solution, so the 16 words get a seeded shuffle.
+function extractWordsFromArchive(text, dateStr) {
   try {
-    const res = await fetch(url);
+    const data = JSON.parse(text.trim());
+    if (!Array.isArray(data)) return null;
+    const entry = data.find(e => e && e.date === dateStr) || data[data.length - 1];
+    if (!entry || !Array.isArray(entry.answers)) return null;
+    const members = entry.answers.flatMap(a => (a && a.members) || []);
+    const arr = uniq(members.map(normalizeWord).filter(isWordLike));
+    if (arr.length !== 16) return null;
+    return { words: seededShuffle(arr, entry.date || dateStr), date: entry.date || dateStr };
+  } catch { return null; }
+}
+
+// allorigins /get wraps the upstream body as JSON: {contents: "..."}
+function unwrapAllOriginsGet(text) {
+  try {
+    const outer = JSON.parse(text);
+    return typeof outer.contents === "string" ? outer.contents : null;
+  } catch { return null; }
+}
+
+function fetchWithTimeout(url, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+async function tryFetch(url, parse, timeoutMs = 8000) {
+  try {
+    const res = await fetchWithTimeout(url, timeoutMs);
     if (!res.ok) return null;
     const text = await res.text();
-    return extractWordsFromJson(text);
+    return parse(text);
   } catch (e) {
     console.log("Fetch failed for", url, e);
     return null;
@@ -306,25 +377,47 @@ async function tryFetch(url) {
 async function fetchPuzzle() {
   const today = todayString();
   const nytUrl = `https://www.nytimes.com/svc/connections/v2/${today}.json`;
+  const enc = encodeURIComponent(nytUrl);
+  const parseNyt = text => {
+    const w = extractWordsFromJson(text);
+    return w ? { words: w, date: today } : null;
+  };
 
-  // 1. Try direct (will fail with CORS but costs nothing to try)
-  status.textContent = "Fetching from NYT...";
-  const direct = await tryFetch(nytUrl);
-  if (direct) return direct;
-
-  // 2. Try CORS proxies
-  const proxies = [
-    { name: "allorigins", fn: url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}` },
-    { name: "codetabs", fn: url => `https://api.codetabs.com/v1/proxy/?quest=${encodeURIComponent(url)}` },
+  // All sources are tried in parallel; the first to yield 16 words wins.
+  // The NYT-backed sources preserve the official board order; the GitHub
+  // archive only has solution groupings, so its words get a seeded shuffle.
+  const sources = [
+    // Direct: blocked by CORS in normal browsers, but free to try and works
+    // in webviews/extensions where CORS isn't enforced.
+    { name: "NYT direct", url: nytUrl, parse: parseNyt },
+    { name: "proxy: allorigins", url: `https://api.allorigins.win/raw?url=${enc}`, parse: parseNyt },
+    { name: "proxy: corsproxy.io", url: `https://corsproxy.io/?url=${enc}`, parse: parseNyt },
+    { name: "proxy: allorigins (wrapped)", url: `https://api.allorigins.win/get?url=${enc}`,
+      parse: text => { const inner = unwrapAllOriginsGet(text); return inner ? parseNyt(inner) : null; } },
+    // Daily-updated community archive; raw.githubusercontent.com sends
+    // Access-Control-Allow-Origin: * so no proxy is needed.
+    { name: "GitHub archive", url: "https://raw.githubusercontent.com/Eyefyre/NYT-Connections-Answers/refs/heads/main/connections.json",
+      parse: text => extractWordsFromArchive(text, today) },
   ];
 
-  for (const proxy of proxies) {
-    status.textContent = `Trying proxy (${proxy.name})...`;
-    const result = await tryFetch(proxy.fn(nytUrl));
-    if (result) return result;
-  }
-
-  return null;
+  status.textContent = "Fetching puzzle...";
+  return new Promise(resolve => {
+    let pending = sources.length;
+    let settled = false;
+    for (const source of sources) {
+      tryFetch(source.url, source.parse).then(result => {
+        pending--;
+        if (settled) return;
+        if (result) {
+          settled = true;
+          console.log("Puzzle loaded via", source.name);
+          resolve(result);
+        } else if (pending === 0) {
+          resolve(null);
+        }
+      });
+    }
+  });
 }
 
 // ── Grid & Drag-and-Drop ──
@@ -660,6 +753,49 @@ function loadWordsFromHash() {
   return list.length === 16 ? list : null;
 }
 
+const retryBtn = document.getElementById("retry-btn");
+
+async function attemptAutoLoad() {
+  errorDiv.textContent = "";
+  retryBtn.style.display = "none";
+  manualDiv.style.display = "none";
+  document.getElementById("bookmarklet-info").style.display = "none";
+
+  try {
+    const result = await fetchPuzzle();
+    if (result) {
+      words = result.words;
+      status.textContent = result.date === todayString()
+        ? `Today's puzzle (${result.date})`
+        : `Puzzle for ${result.date} (latest available)`;
+      renderGrid();
+      return true;
+    }
+  } catch (e) {
+    console.error("Fetch error:", e);
+  }
+
+  // Show fallbacks
+  status.textContent = "Could not fetch puzzle automatically.";
+  retryBtn.style.display = "block";
+  showManualInput("All sources failed (network or CORS). Retry, or use a fallback below.");
+  showBookmarklet();
+  return false;
+}
+
+async function retryFetch() {
+  retryBtn.disabled = true;
+  retryBtn.textContent = "Retrying...";
+  try {
+    await attemptAutoLoad();
+  } finally {
+    retryBtn.disabled = false;
+    retryBtn.textContent = "Try Again";
+  }
+}
+
+window.retryFetch = retryFetch;
+
 async function init() {
   // 1. Check URL hash (bookmarklet landing)
   const hashWords = loadWordsFromHash();
@@ -670,23 +806,8 @@ async function init() {
     return;
   }
 
-  // 2. Try direct API fetch
-  try {
-    const result = await fetchPuzzle();
-    if (result) {
-      words = result;
-      status.textContent = `Today's puzzle (${todayString()})`;
-      renderGrid();
-      return;
-    }
-  } catch (e) {
-    console.error("Fetch error:", e);
-  }
-
-  // 3. Show fallbacks
-  status.textContent = "Could not fetch puzzle automatically.";
-  showManualInput("CORS blocked the API request.");
-  showBookmarklet();
+  // 2. Try the fetch chain
+  await attemptAutoLoad();
 }
 
 // Re-check hash on navigation (e.g. bookmarklet redirect)
@@ -697,6 +818,7 @@ window.addEventListener("hashchange", function() {
     status.textContent = `Today's puzzle (${todayString()})`;
     errorDiv.textContent = "";
     manualDiv.style.display = "none";
+    retryBtn.style.display = "none";
     document.getElementById("bookmarklet-info").style.display = "none";
     renderGrid();
   }
