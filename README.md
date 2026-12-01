@@ -6,24 +6,16 @@ A single-page tool that fetches today's [NYT Connections](https://www.nytimes.co
 
 ## Usage
 
-Open `index.html` in a browser, or serve it locally:
+Visit the GitHub Pages site, or serve the repo locally:
 
 ```
 python3 -m http.server 8000
 ```
 
-The page will attempt to fetch today's puzzle automatically, trying several
-sources in parallel and using whichever succeeds first:
+The page loads today's puzzle from this repo's own `puzzles/` folder, which a
+scheduled GitHub Action (`.github/workflows/fetch-puzzles.yml`) fills with NYT
+puzzles up to two weeks ahead. Because the path is relative, the page must be
+served over HTTP (e.g. GitHub Pages), not opened as a local file.
 
-1. This repo's own `puzzles/` folder, which a scheduled GitHub Action
-   (`.github/workflows/fetch-puzzles.yml`) fills with NYT puzzles up to two
-   weeks ahead
-2. CORS proxies in front of the NYT API (allorigins and its hexlet mirror,
-   corsproxy.io)
-3. The NYT Connections API directly (works where CORS isn't enforced)
-4. A [daily-updated community archive](https://github.com/Eyefyre/NYT-Connections-Answers)
-   on GitHub (CORS-friendly; words are shuffled client-side so the solution
-   groupings don't spoil the puzzle)
-
-If every source fails, a Try Again button appears, along with manual-paste and
-bookmarklet fallbacks.
+If the puzzle can't be loaded, a Try Again button appears, along with
+manual-paste and bookmarklet fallbacks.
