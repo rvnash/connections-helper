@@ -383,37 +383,55 @@ async function fetchPuzzle() {
     return w ? { words: w, date: today } : null;
   };
 
-  // All sources are tried in parallel; the first to yield 16 words wins.
+  // All sources are tried in parallel; the first to yield today's 16 words
+  // wins. A result for an older date (the archive's last entry, when it hasn't
+  // caught up yet) is held back and used only if every other source fails.
   // The NYT-backed sources preserve the official board order; the GitHub
   // archive only has solution groupings, so its words get a seeded shuffle.
+  // Ordered by how likely each is to return today's puzzle, then by speed
+  // (requests still run in parallel, so order only decides which is issued first).
+  const unwrapNyt = text => { const inner = unwrapAllOriginsGet(text); return inner ? parseNyt(inner) : null; };
   const sources = [
+    // This repo's own copy, stored ahead of time by the fetch-puzzles GitHub
+    // Action. Relative URL is same-origin on GitHub Pages; the raw URL covers
+    // the page being opened from a local file or another host.
+    { name: "repo (same origin)", url: `puzzles/${today}.json`, parse: parseNyt },
+    { name: "repo (raw GitHub)", url: `https://raw.githubusercontent.com/rvnash/connections-helper/main/puzzles/${today}.json`, parse: parseNyt },
+    // Mirror of allorigins; the most reliable of the public proxies.
+    { name: "proxy: allorigins mirror (hexlet)", url: `https://allorigins.hexlet.app/raw?url=${enc}`, parse: parseNyt },
+    { name: "proxy: allorigins mirror (hexlet, wrapped)", url: `https://allorigins.hexlet.app/get?url=${enc}`, parse: unwrapNyt },
+    { name: "proxy: allorigins", url: `https://api.allorigins.win/raw?url=${enc}`, parse: parseNyt },
+    { name: "proxy: allorigins (wrapped)", url: `https://api.allorigins.win/get?url=${enc}`, parse: unwrapNyt },
+    // Community archive; fast and CORS-friendly (raw.githubusercontent.com
+    // sends Access-Control-Allow-Origin: *), but it can lag a day behind.
+    { name: "GitHub archive", url: "https://raw.githubusercontent.com/Eyefyre/NYT-Connections-Answers/refs/heads/main/connections.json",
+      parse: text => extractWordsFromArchive(text, today) },
     // Direct: blocked by CORS in normal browsers, but free to try and works
     // in webviews/extensions where CORS isn't enforced.
     { name: "NYT direct", url: nytUrl, parse: parseNyt },
-    { name: "proxy: allorigins", url: `https://api.allorigins.win/raw?url=${enc}`, parse: parseNyt },
+    // Now answers 401 "A valid API key is required" for keyless requests.
     { name: "proxy: corsproxy.io", url: `https://corsproxy.io/?url=${enc}`, parse: parseNyt },
-    { name: "proxy: allorigins (wrapped)", url: `https://api.allorigins.win/get?url=${enc}`,
-      parse: text => { const inner = unwrapAllOriginsGet(text); return inner ? parseNyt(inner) : null; } },
-    // Daily-updated community archive; raw.githubusercontent.com sends
-    // Access-Control-Allow-Origin: * so no proxy is needed.
-    { name: "GitHub archive", url: "https://raw.githubusercontent.com/Eyefyre/NYT-Connections-Answers/refs/heads/main/connections.json",
-      parse: text => extractWordsFromArchive(text, today) },
   ];
 
   status.textContent = "Fetching puzzle...";
   return new Promise(resolve => {
     let pending = sources.length;
     let settled = false;
+    let stale = null;  // older puzzle (archive's last entry), used only as a last resort
     for (const source of sources) {
       tryFetch(source.url, source.parse).then(result => {
         pending--;
         if (settled) return;
-        if (result) {
+        if (result && result.date === today) {
           settled = true;
           console.log("Puzzle loaded via", source.name);
           resolve(result);
-        } else if (pending === 0) {
-          resolve(null);
+          return;
+        }
+        if (result && !stale) stale = { result, name: source.name };
+        if (pending === 0) {
+          if (stale) console.log("Puzzle loaded via", stale.name, "(stale:", stale.result.date + ")");
+          resolve(stale ? stale.result : null);
         }
       });
     }
