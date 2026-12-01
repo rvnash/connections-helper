@@ -21,6 +21,7 @@
     user-select: none;
     overscroll-behavior: none;
     overflow: hidden;
+    touch-action: none;  /* pinch and pan are handled in script */
     -webkit-touch-callout: none;
   }
 
@@ -45,6 +46,10 @@
     width: min(420px, 95vw, 70dvh);
     aspect-ratio: 1;
     position: relative;
+    /* Zoomed via transform; sits above the rest of the page while enlarged */
+    transform-origin: 0 0;
+    z-index: 10;
+    background: #121214;
   }
 
   .cell {
@@ -333,6 +338,8 @@ async function fetchPuzzle() {
 let words = [];
 let cells = [];  // cells[slot] = DOM element at that grid slot
 let dragState = null;
+// Grid zoom: scale (1 = normal size, the minimum) and offset in screen px.
+const zoom = { s: 1, x: 0, y: 0 };
 
 const grid = document.getElementById("grid");
 const status = document.getElementById("status");
@@ -394,7 +401,7 @@ function renderGrid() {
 
 function getSlotRect(slot) {
   const gridRect = grid.getBoundingClientRect();
-  const gap = 8;
+  const gap = 8 * zoom.s;
   const cols = 4;
   const cellW = (gridRect.width - gap * (cols - 1)) / cols;
   const cellH = (gridRect.height - gap * (cols - 1)) / cols;
@@ -438,8 +445,8 @@ function moveGap(from, to) {
     if (el === dragState.cell) continue;
     const oldR = oldRects.get(el);
     const newR = el.getBoundingClientRect();
-    const dx = oldR.left - newR.left;
-    const dy = oldR.top - newR.top;
+    const dx = (oldR.left - newR.left) / zoom.s;
+    const dy = (oldR.top - newR.top) / zoom.s;
     if (dx === 0 && dy === 0) continue;
     el.style.transition = "none";
     el.style.transform = `translate(${dx}px, ${dy}px)`;
@@ -450,7 +457,7 @@ function moveGap(from, to) {
 }
 
 function onPointerDown(e) {
-  if (dragState) return;
+  if (dragState || pointers.size > 1) return;
   e.preventDefault();
 
   const cell = e.currentTarget;
@@ -458,14 +465,15 @@ function onPointerDown(e) {
   const rect = cell.getBoundingClientRect();
   const gridRect = grid.getBoundingClientRect();
 
-  // Create a floating clone that follows the pointer
+  // Create a floating clone that follows the pointer. Rects are in screen
+  // px; the clone is positioned inside the (possibly zoomed) grid, so divide.
   const clone = cell.cloneNode(true);
   clone.className = "cell dragging";
   clone.style.position = "absolute";
-  clone.style.width = rect.width + "px";
-  clone.style.height = rect.height + "px";
-  clone.style.left = (rect.left - gridRect.left) + "px";
-  clone.style.top = (rect.top - gridRect.top) + "px";
+  clone.style.width = rect.width / zoom.s + "px";
+  clone.style.height = rect.height / zoom.s + "px";
+  clone.style.left = (rect.left - gridRect.left) / zoom.s + "px";
+  clone.style.top = (rect.top - gridRect.top) / zoom.s + "px";
   clone.style.margin = "0";
   grid.appendChild(clone);
 
@@ -479,6 +487,7 @@ function onPointerDown(e) {
     cell,
     clone,
     gapSlot: slot,
+    startSlot: slot,
     offsetX: e.clientX - rect.left,
     offsetY: e.clientY - rect.top,
     pointerId: e.pointerId,
@@ -500,10 +509,10 @@ function onPointerMove(e) {
   const cloneH = parseFloat(clone.style.height);
 
   // Clamp clone position to stay inside the grid
-  let left = e.clientX - offsetX - gridRect.left;
-  let top = e.clientY - offsetY - gridRect.top;
-  left = Math.max(0, Math.min(left, gridRect.width - cloneW));
-  top = Math.max(0, Math.min(top, gridRect.height - cloneH));
+  let left = (e.clientX - offsetX - gridRect.left) / zoom.s;
+  let top = (e.clientY - offsetY - gridRect.top) / zoom.s;
+  left = Math.max(0, Math.min(left, gridRect.width / zoom.s - cloneW));
+  top = Math.max(0, Math.min(top, gridRect.height / zoom.s - cloneH));
 
   clone.style.left = left + "px";
   clone.style.top = top + "px";
@@ -520,7 +529,8 @@ function onPointerUp(e) {
   e.preventDefault();
 
   const { cell, clone, gapSlot, pointerId } = dragState;
-  cell.releasePointerCapture(pointerId);
+  dragState.settling = true;
+  try { cell.releasePointerCapture(pointerId); } catch {}
 
   cell.removeEventListener("pointermove", onPointerMove);
   cell.removeEventListener("pointerup", onPointerUp);
@@ -530,8 +540,8 @@ function onPointerUp(e) {
   // Animate clone to final slot position
   const gridRect = grid.getBoundingClientRect();
   const slotR = getSlotRect(gapSlot);
-  const targetLeft = slotR.left - gridRect.left;
-  const targetTop = slotR.top - gridRect.top;
+  const targetLeft = (slotR.left - gridRect.left) / zoom.s;
+  const targetTop = (slotR.top - gridRect.top) / zoom.s;
 
   const currentLeft = parseFloat(clone.style.left);
   const currentTop = parseFloat(clone.style.top);
@@ -553,6 +563,129 @@ function onPointerUp(e) {
     settle();
   }
 }
+
+// Abandon a drag in progress and put the tile back where it started
+// (used when a second finger lands, turning the gesture into a pinch).
+function cancelDrag() {
+  const { cell, clone, gapSlot, startSlot, pointerId } = dragState;
+  cell.removeEventListener("pointermove", onPointerMove);
+  cell.removeEventListener("pointerup", onPointerUp);
+  cell.removeEventListener("pointercancel", onPointerUp);
+  cell.removeEventListener("lostpointercapture", onPointerUp);
+  try { cell.releasePointerCapture(pointerId); } catch {}
+  if (gapSlot !== startSlot) moveGap(gapSlot, startSlot);
+  cell.style.visibility = "";
+  clone.remove();
+  dragState = null;
+}
+
+// ── Pinch Zoom & Pan (grid only) ──
+// Pinch anywhere to zoom the grid; drag anywhere outside a tile to pan it.
+// The normal size is the minimum, and the zoomed grid always keeps its
+// original footprint covered, so it can't be dragged away.
+
+const MAX_ZOOM = 4;
+const pointers = new Map();  // pointerId -> {x, y} for every pointer that is down
+let pinch = null;            // {a, b, startDist, startScale, midX, midY}
+let pan = null;              // {id}
+
+function applyZoom() {
+  zoom.x = Math.min(0, Math.max(grid.offsetWidth * (1 - zoom.s), zoom.x));
+  zoom.y = Math.min(0, Math.max(grid.offsetHeight * (1 - zoom.s), zoom.y));
+  grid.style.transform = zoom.s === 1
+    ? ""
+    : `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
+}
+
+// Set the scale so the grid point now under (fromX, fromY) ends up at (toX, toY).
+function zoomAt(fromX, fromY, newScale, toX = fromX, toY = fromY) {
+  newScale = Math.min(MAX_ZOOM, Math.max(1, newScale));
+  const r = grid.getBoundingClientRect();
+  const localX = (fromX - r.left) / zoom.s;
+  const localY = (fromY - r.top) / zoom.s;
+  zoom.x += toX - localX * newScale - r.left;
+  zoom.y += toY - localY * newScale - r.top;
+  zoom.s = newScale;
+  applyZoom();
+}
+
+function endPointer(e) {
+  const id = e.pointerId;
+  if (!pointers.delete(id)) return;
+  if (pinch && (id === pinch.a || id === pinch.b)) {
+    // The finger still down carries on as a pan
+    const rest = id === pinch.a ? pinch.b : pinch.a;
+    pinch = null;
+    pan = pointers.has(rest) ? { id: rest } : null;
+  } else if (pan && pan.id === id) {
+    pan = null;
+  }
+}
+
+// Capture phase, so these run before the tiles' own drag handlers.
+document.addEventListener("pointerdown", function(e) {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!cells.length) return;
+  if (pointers.size === 2) {
+    if (dragState && !dragState.settling) cancelDrag();
+    const [a, b] = [...pointers.keys()];
+    const A = pointers.get(a), B = pointers.get(b);
+    pan = null;
+    pinch = {
+      a, b,
+      startDist: Math.hypot(A.x - B.x, A.y - B.y) || 1,
+      startScale: zoom.s,
+      midX: (A.x + B.x) / 2,
+      midY: (A.y + B.y) / 2,
+    };
+  } else if (pointers.size === 1 && !e.target.closest(".cell, textarea, input, button, a")) {
+    pan = { id: e.pointerId };
+  }
+}, true);
+
+document.addEventListener("pointermove", function(e) {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  if (e.pointerType === "mouse" && e.buttons === 0) { endPointer(e); return; }
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX;
+  p.y = e.clientY;
+  if (pinch && (e.pointerId === pinch.a || e.pointerId === pinch.b)) {
+    const A = pointers.get(pinch.a), B = pointers.get(pinch.b);
+    const midX = (A.x + B.x) / 2, midY = (A.y + B.y) / 2;
+    const dist = Math.hypot(A.x - B.x, A.y - B.y);
+    zoomAt(pinch.midX, pinch.midY, pinch.startScale * dist / pinch.startDist, midX, midY);
+    pinch.midX = midX;
+    pinch.midY = midY;
+  } else if (pan && pan.id === e.pointerId && !dragState) {
+    zoom.x += dx;
+    zoom.y += dy;
+    applyZoom();
+  }
+}, true);
+
+document.addEventListener("pointerup", endPointer, true);
+document.addEventListener("pointercancel", endPointer, true);
+window.addEventListener("blur", function() { pointers.clear(); pinch = null; pan = null; });
+window.addEventListener("resize", applyZoom);
+
+// Trackpad / mouse: pinch or ctrl+wheel zooms, plain scrolling pans while zoomed.
+document.addEventListener("wheel", function(e) {
+  if (!cells.length || e.target.closest("textarea")) return;
+  if (e.ctrlKey) {
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, zoom.s * Math.exp(-e.deltaY * 0.01));
+  } else if (zoom.s > 1) {
+    e.preventDefault();
+    zoom.x -= e.deltaX;
+    zoom.y -= e.deltaY;
+    applyZoom();
+  }
+}, { passive: false });
+
+// Stop iOS Safari's own page zoom from competing with the grid zoom.
+document.addEventListener("gesturestart", function(e) { e.preventDefault(); });
 
 // ── Manual Input ──
 
@@ -594,9 +727,9 @@ function handleManualInput() {
 // Make it available globally for the console-based approach
 window.handleManualInput = handleManualInput;
 
-// Prevent iOS Safari scroll/rubber-band while dragging
+// Prevent iOS Safari scroll/rubber-band while dragging, pinching or panning
 document.addEventListener("touchmove", function(e) {
-  if (dragState) e.preventDefault();
+  if (dragState || pinch || pan) e.preventDefault();
 }, { passive: false });
 
 // ── Bookmarklet ──
